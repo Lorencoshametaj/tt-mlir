@@ -2909,9 +2909,9 @@ def TTNN_ArangeOp : TTNN_CreationOp<"arange", [CanExecuteOnHostTrait]> {
   }];
 
   let arguments = (ins Optional<TTNN_Device>:$device,
-                       I64Attr:$start,
-                       I64Attr:$end,
-                       I64Attr:$step,
+                       SI64Attr:$start,
+                       SI64Attr:$end,
+                       SI64Attr:$step,
                        OptionalAttr<TTNN_LayoutAttr>:$layout);
 
   let results = (outs AnyRankedTensor:$result);
