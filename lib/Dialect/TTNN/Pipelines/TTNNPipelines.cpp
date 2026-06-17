@@ -192,6 +192,8 @@ void createTTNNPipelineLoweringPasses(OpPassManager &pm,
   // Resolve composite ops into typed ops (with OpModel) or inline their
   // decompositions.
   pm.addPass(createTTNNResolveComposites());
+  // Add pass to clean up the dead code.
+  pm.addPass(mlir::createSymbolDCEPass());
   // Add pass to remove unused values.
   if (removeDeadValuesEnabled) {
     pm.addPass(mlir::createRemoveDeadValuesPass());
