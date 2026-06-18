@@ -84,8 +84,8 @@ ArgMaxOpDimRewritePattern::matchAndRewrite(ttnn::ArgMaxOp srcOp,
       utils::RankedTensorTypeFactory::create(outputType, permutedOutputShape);
 
   // Create argmax on last dim of permuted tensor.
-  mlir::IntegerAttr lastDimAttr = mlir::IntegerAttr::get(
-      mlir::IntegerType::get(getContext(), 32), rank - 1);
+  mlir::IntegerAttr lastDimAttr =
+      rewriter.getSI32IntegerAttr(static_cast<int32_t>(rank - 1));
   auto argMaxOp = rewriter.create<ttnn::ArgMaxOp>(
       srcOp->getLoc(), permutedOutputType, forwardPermute, lastDimAttr,
       srcOp.getKeepDimAttr(), srcOp.getUseMulticoreAttr());
