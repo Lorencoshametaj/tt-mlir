@@ -9864,6 +9864,127 @@ class StableHLOBuilder(Builder):
 
         return op.result
 
+    ############### stablehlo.CustomCallOp @tt.moe_decode ###############
+
+    def moe_decode(
+        self,
+        tokens: Operand,
+        expert_indices: Operand,
+        expert_scores: Operand,
+        expert_mapping: Operand,
+        w0: Operand,
+        w1: Operand,
+        w2: Operand,
+        num_devices: int,
+        cluster_axis: int,
+        layer_id: int,
+        output_height_shard_dim: int,
+        intermediate_size: int,
+        output_shape: Shape,
+        output_type: torch.dtype,
+        bias_0: Optional[Operand] = None,
+        bias_1: Optional[Operand] = None,
+        bias_2: Optional[Operand] = None,
+        activation_function: str = "silu",
+        bh_ring_size: Optional[int] = None,
+        loc: Optional[str] = None,
+        unit_attrs: Optional[List[str]] = None,
+    ) -> OpResult:
+        """
+        Emit a `stablehlo.custom_call @tt.moe_decode` (the whole MoE decode
+        block). StableHLOToTTIR converts it to `ttcore.composite "moe_decode"`,
+        which TTNNResolveComposites resolves to all_to_all_dispatch_metadata +
+        weight-prep + moe_compute. Operands in canonical order: tokens,
+        expert_indices, expert_scores, expert_mapping, w0, w1, w2,
+        [bias_0, bias_1, bias_2]. has_bias is encoded by the operand count.
+        """
+        has_bias = bias_0 is not None
+        inputs = [tokens, expert_indices, expert_scores, expert_mapping, w0, w1, w2]
+        if has_bias:
+            inputs += [bias_0, bias_1, bias_2]
+
+        output_type_mlir = self._create_ranked_tensor_type(
+            output_shape, self._get_type_from_torch_dtype(output_type)
+        )
+
+        # Parameters travel as string-valued frontend attributes (parsed back to
+        # typed composite_attributes by the StableHLOToTTIR conversion).
+        frontend_attrs = {
+            "num_devices": StringAttr.get(str(num_devices)),
+            "cluster_axis": StringAttr.get(str(cluster_axis)),
+            "layer_id": StringAttr.get(str(layer_id)),
+            "output_height_shard_dim": StringAttr.get(str(output_height_shard_dim)),
+            "intermediate_size": StringAttr.get(str(intermediate_size)),
+            "activation_function": StringAttr.get(activation_function),
+        }
+        if bh_ring_size is not None:
+            frontend_attrs["bh_ring_size"] = StringAttr.get(str(bh_ring_size))
+
+        loc = self._get_location() if loc is None else Location.name(loc)
+
+        op = stablehlo.CustomCallOp(
+            [output_type_mlir],
+            inputs,
+            "tt.moe_decode",
+            api_version=IntegerAttr.get(IntegerType.get_signless(32), 0),
+            loc=loc,
+        )
+        op.operation.attributes["mhlo.frontend_attributes"] = DictAttr.get(
+            frontend_attrs, self._ctx
+        )
+        if unit_attrs is not None:
+            for attr_name in unit_attrs:
+                op.operation.attributes[attr_name] = UnitAttr.get(self._ctx)
+
+        # Golden composes the dispatch + combine references; needs the a2a output
+        # MLIR types (dispatched [1, tokens_global, H], indices/scores
+        # [1, tokens_global, K]).
+        toks_shape = list(self.get_shape(tokens))
+        idx_shape = list(self.get_shape(expert_indices))
+        M, H = toks_shape[-2], toks_shape[-1]
+        K = idx_shape[-1]
+        total_tokens = num_devices * M
+        disp_ty = self._create_ranked_tensor_type(
+            [1, total_tokens, H], self.get_type(tokens)
+        )
+        idx_ty = self._create_ranked_tensor_type(
+            [1, total_tokens, K], self.get_type(expert_indices)
+        )
+        scr_ty = self._create_ranked_tensor_type(
+            [1, total_tokens, K], self.get_type(expert_scores)
+        )
+
+        def _g(v):
+            return self._get_golden_tensor(v) if v is not None else None
+
+        golden_fn = get_custom_call_golden_function("tt.moe_decode")
+        golden_output = golden_fn(
+            _g(tokens),
+            _g(expert_indices),
+            _g(expert_scores),
+            _g(expert_mapping),
+            _g(w0),
+            _g(w1),
+            _g(w2),
+            num_devices,
+            cluster_axis,
+            layer_id,
+            output_height_shard_dim,
+            intermediate_size,
+            activation_function,
+            disp_ty,
+            idx_ty,
+            scr_ty,
+            bias_0=_g(bias_0),
+            bias_1=_g(bias_1),
+            bias_2=_g(bias_2),
+            bh_ring_size=bh_ring_size,
+            output_type_mlir=op.result.type,
+        )
+        self._set_golden_tensor(op.result, golden_output)
+
+        return op.result
+
     # ----- Public Shardy Attribute Generators ----
 
     def mesh_axis_attr(

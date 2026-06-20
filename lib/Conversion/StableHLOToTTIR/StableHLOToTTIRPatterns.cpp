@@ -8,6 +8,7 @@
 #include "ttmlir/Dialect/StableHLO/Utils/GSPMDUtils.h"
 #include "ttmlir/Dialect/StableHLO/Utils/ShardingUtils.h"
 #include "ttmlir/Dialect/StableHLO/Utils/ShardyUtils.h"
+#include "ttmlir/Dialect/StableHLO/Utils/StableHLOUtils.h"
 #include "ttmlir/Dialect/StableHLO/Utils/Utils.h"
 #include "ttmlir/Dialect/TTCore/IR/TTCore.h"
 #include "ttmlir/Dialect/TTCore/IR/TTCoreOps.h"
@@ -9363,6 +9364,332 @@ public:
 } // namespace
 
 namespace {
+// Return the device mesh shape for the module. moe_decode is lowered inside the
+// StableHLOToTTIR dialect conversion, in the same pass that converts sdy.mesh ->
+// ttcore.meshes; the firing order between the two patterns is not guaranteed, so
+// read whichever form is present (ttcore.meshes once the mesh pattern fired, the
+// sdy.mesh op otherwise). Returns {} when the module carries no mesh.
+static llvm::SmallVector<int64_t> getModuleMeshShape(ModuleOp moduleOp) {
+  if (auto meshes = moduleOp->getAttrOfType<ttcore::MeshesAttr>(
+          ttcore::MeshesAttr::name);
+      meshes && !meshes.getMeshes().empty()) {
+    return llvm::SmallVector<int64_t>(meshes.getMeshes()[0].getShape());
+  }
+  llvm::SmallVector<mlir::sdy::MeshOp> meshOps =
+      mlir::tt::shardy_utils::getMeshOps(moduleOp);
+  if (!meshOps.empty()) {
+    return mlir::tt::shardy_utils::getMeshShapeFromMeshAttr(
+        meshOps[0].getMeshAttr());
+  }
+  return {};
+}
+
+// Synthesize the moe_decode expert_mapping as a replicated 2D [D, E] uint16
+// constant: entry [d, e] is the device id that owns expert e (the same value on
+// every row d), matching the frontend's _composite_expert_mapping table and the
+// TTNN all_to_all_dispatch_metadata 2D [D, E] contract. The compiler derives it
+// from topology so the frontend composite stays mesh-agnostic: D = numDevices
+// (the cluster-axis size), E = expertsPerDevice * numDevices (global expert
+// count), and owner(e) = e / expertsPerDevice. expertsPerDevice is the (already
+// EP-sharded) expert dim of w0.
+//
+// NOTE: this is the simple contiguous owner layout (cluster_axis != 0 / no
+// replicated axis), which is what the 1xN dispatch ring needs. The replicated
+// cluster_axis==0 interleave (4x8) is a separate TODO, tracked with the on-device
+// reduce-scatter work.
+static Value synthesizeMoeDecodeExpertMapping(OpBuilder &builder, Location loc,
+                                              int64_t numDevices,
+                                              int64_t expertsPerDevice) {
+  int64_t numExperts = expertsPerDevice * numDevices;
+  auto u16 = builder.getIntegerType(16, /*isSigned=*/false);
+  auto mappingTy = RankedTensorType::get({numDevices, numExperts}, u16);
+
+  llvm::SmallVector<llvm::APInt> values;
+  values.reserve(numDevices * numExperts);
+  for (int64_t d = 0; d < numDevices; ++d) {
+    for (int64_t e = 0; e < numExperts; ++e) {
+      values.emplace_back(/*numBits=*/16,
+                          static_cast<uint64_t>(e / expertsPerDevice),
+                          /*isSigned=*/false);
+    }
+  }
+  return builder.create<ttir::ConstantOp>(
+      loc, mappingTy, DenseElementsAttr::get(mappingTy, values));
+}
+
+// Build the moe_decode decomposition body: the all_to_all_dispatch_metadata ->
+// moe_compute reference chain. ttcore.composite "moe_decode" is promoted to the
+// fused op set by TTNNResolveComposites; this body is the fallback inlined when
+// that typed promotion is not possible (e.g. composite-resolution=inline / no
+// OpModel). operands are the composite inputs in canonical order:
+// [tokens, expert_indices, expert_scores, expert_mapping, w0, w1, w2,
+//  (bias_0, bias_1, bias_2)?].
+static Value buildMoeDecodeDecompositionBody(
+    ConversionPatternRewriter &rewriter, Location loc, ValueRange operands,
+    bool hasBias, int64_t numDevices, int64_t clusterAxis, uint32_t layerId,
+    uint32_t outputHeightShardDim, uint32_t intermediateSize,
+    ttcore::MoEActivationFunction activation,
+    std::optional<uint32_t> bhRingSize, RankedTensorType outputType) {
+  Value tokens = operands[0];
+  Value indices = operands[1];
+  Value scores = operands[2];
+  Value mapping = operands[3];
+  // all_to_all_dispatch_metadata requires expert_mapping as 4D [1, 1, D, E]
+  // (the op contract tightened upstream). The moe_decode composite also accepts
+  // a 2D [D, E] mapping (see getMoeDecodeShardingRule), so normalize 2D -> 4D
+  // here before synthesizing the a2a/moe ops.
+  if (auto mappingTy = mlir::cast<RankedTensorType>(mapping.getType());
+      mappingTy.getRank() == 2) {
+    SmallVector<int64_t, 4> shape4D = {1, 1, mappingTy.getShape()[0],
+                                       mappingTy.getShape()[1]};
+    mapping = rewriter.create<ttir::ReshapeOp>(
+        loc, RankedTensorType::get(shape4D, mappingTy.getElementType()),
+        mapping, rewriter.getI32ArrayAttr(llvm::to_vector_of<int32_t>(shape4D)));
+  }
+  Value w0 = operands[4], w1 = operands[5], w2 = operands[6];
+  Value bias0 = hasBias ? operands[7] : Value();
+  Value bias1 = hasBias ? operands[8] : Value();
+  Value bias2 = hasBias ? operands[9] : Value();
+
+  auto tokensTy = mlir::cast<RankedTensorType>(tokens.getType());
+  auto idxTy = mlir::cast<RankedTensorType>(indices.getType());
+  auto scrTy = mlir::cast<RankedTensorType>(scores.getType());
+  int64_t M = tokensTy.getShape()[tokensTy.getRank() - 2];
+  int64_t H = tokensTy.getShape().back();
+  int64_t K = idxTy.getShape().back();
+  int64_t totalTokens = numDevices * M;
+
+  // a2a outputs are 3D [1, tokens_global, C] per its TTIR contract.
+  auto dispatchedTy =
+      RankedTensorType::get({1, totalTokens, H}, tokensTy.getElementType());
+  auto outIdxTy =
+      RankedTensorType::get({1, totalTokens, K}, idxTy.getElementType());
+  auto outScrTy =
+      RankedTensorType::get({1, totalTokens, K}, scrTy.getElementType());
+
+  auto a2a = rewriter.create<ttir::AllToAllDispatchMetadataOp>(
+      loc, dispatchedTy, outIdxTy, outScrTy, tokens, indices, scores, mapping,
+      rewriter.getI64IntegerAttr(numDevices),
+      rewriter.getI64IntegerAttr(clusterAxis));
+
+  IntegerType u32 = rewriter.getIntegerType(32, /*isSigned=*/false);
+
+  auto moe = rewriter.create<ttir::MoeComputeOp>(
+      loc, outputType, a2a.getDispatched(), a2a.getIndices(), a2a.getScores(),
+      mapping, w0, w1, w2, bias0, bias1, bias2,
+      rewriter.getIntegerAttr(u32, layerId),
+      rewriter.getIntegerAttr(u32, outputHeightShardDim),
+      rewriter.getIntegerAttr(u32, intermediateSize),
+      ttcore::MoEActivationFunctionAttr::get(rewriter.getContext(), activation),
+      rewriter.getIntegerAttr(u32, clusterAxis));
+  return moe.getCombineOutput();
+}
+
+// Converts stablehlo.custom_call @tt.moe_decode -> ttcore.composite
+// "moe_decode". Mirrors the flash_mla_prefill pattern: parse the string
+// frontend attributes into typed composite_attributes, synthesize a private
+// TTIR decomposition func, and emit the carrier composite that
+// TTNNResolveComposites resolves.
+class StableHLOToTTCoreMoeDecodeOpConversionPattern
+    : public OpConversionPattern<mlir::stablehlo::CustomCallOp> {
+  using OpConversionPattern<mlir::stablehlo::CustomCallOp>::OpConversionPattern;
+
+public:
+  LogicalResult
+  matchAndRewrite(mlir::stablehlo::CustomCallOp srcOp,
+                  mlir::stablehlo::CustomCallOp::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (adaptor.getCallTargetNameAttr() != "tt.moe_decode") {
+      return failure();
+    }
+
+    // Attributes arrive in one of two forms:
+    //  - Route B (builder / direct custom_call): string-valued
+    //    mhlo.frontend_attributes.
+    //  - Route A (StableHLOCompositeBuilder composite that
+    //    FlattenOrConvertComposites converted to a custom_call because
+    //    tt.moe_decode is in kCompositesWithCustomSharding): typed
+    //    composite_attributes carried under tt.composite_attributes.
+    mlir::DictionaryAttr compAttrs =
+        mlir::dyn_cast_or_null<mlir::DictionaryAttr>(srcOp->getDiscardableAttr(
+            mlir::tt::stablehlo::utils::kCustomCallCompositeAttrsKey));
+    mlir::DictionaryAttr fe = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(
+        srcOp->getDiscardableAttr("mhlo.frontend_attributes"));
+    if (!compAttrs && !fe) {
+      return rewriter.notifyMatchFailure(
+          srcOp, "moe_decode op must have tt.composite_attributes or "
+                 "mhlo.frontend_attributes.");
+    }
+
+    // Required integer attributes: typed IntegerAttr (Route A) or
+    // string-encoded (Route B).
+    auto readReqInt = [&](StringRef name, int64_t &out) -> LogicalResult {
+      if (compAttrs) {
+        if (auto i = compAttrs.getAs<mlir::IntegerAttr>(name)) {
+          out = i.getInt();
+          return success();
+        }
+      }
+      if (fe) {
+        if (auto s = fe.getAs<mlir::StringAttr>(name)) {
+          if (llvm::to_integer(s.getValue(), out)) {
+            return success();
+          }
+        }
+      }
+      return rewriter.notifyMatchFailure(
+          srcOp, "moe_decode requires integer attribute '" + name.str() + "'.");
+    };
+    // num_devices is NOT a composite attribute: the frontend composite is
+    // mesh-agnostic, so the dispatch-ring device count is derived here from the
+    // module mesh (num_devices = meshShape[cluster_axis]).
+    int64_t clusterAxis, layerId, outputHeightShardDim, intermediateSize;
+    if (failed(readReqInt("cluster_axis", clusterAxis)) ||
+        failed(readReqInt("layer_id", layerId)) ||
+        failed(readReqInt("output_height_shard_dim", outputHeightShardDim)) ||
+        failed(readReqInt("intermediate_size", intermediateSize))) {
+      return failure();
+    }
+
+    llvm::SmallVector<int64_t> meshShape =
+        getModuleMeshShape(srcOp->getParentOfType<ModuleOp>());
+    if (clusterAxis < 0 || clusterAxis >= static_cast<int64_t>(meshShape.size())) {
+      return rewriter.notifyMatchFailure(
+          srcOp, "moe_decode: cluster_axis out of range for the module mesh "
+                 "(no ttcore.meshes / sdy.mesh, or bad cluster_axis).");
+    }
+    int64_t numDevices = meshShape[clusterAxis];
+
+    // activation_function (optional, default silu). StringAttr in both forms.
+    ttcore::MoEActivationFunction activation =
+        ttcore::MoEActivationFunction::Silu;
+    mlir::StringAttr actStr;
+    if (compAttrs) {
+      actStr = compAttrs.getAs<mlir::StringAttr>("activation_function");
+    }
+    if (!actStr && fe) {
+      actStr = fe.getAs<mlir::StringAttr>("activation_function");
+    }
+    if (actStr) {
+      if (auto sym =
+              ttcore::symbolizeMoEActivationFunction(actStr.getValue())) {
+        activation = *sym;
+      } else {
+        return rewriter.notifyMatchFailure(
+            srcOp, "unknown activation_function '" + actStr.getValue() + "'.");
+      }
+    }
+
+    // bh_ring_size (optional): IntegerAttr (Route A) or string (Route B).
+    std::optional<uint32_t> bhRingSize;
+    if (compAttrs) {
+      if (auto i = compAttrs.getAs<mlir::IntegerAttr>("bh_ring_size")) {
+        bhRingSize = static_cast<uint32_t>(i.getInt());
+      }
+    }
+    if (!bhRingSize && fe) {
+      if (auto brStr = fe.getAs<mlir::StringAttr>("bh_ring_size")) {
+        uint32_t br;
+        if (!llvm::to_integer(brStr.getValue(), br)) {
+          return rewriter.notifyMatchFailure(
+              srcOp, "bh_ring_size must be an integer.");
+        }
+        bhRingSize = br;
+      }
+    }
+
+    // The frontend composite is mesh-agnostic and so omits expert_mapping:
+    //   [tokens, expert_indices, expert_scores, w0, w1, w2, (bias_0,1,2)?]
+    // (6 without bias, 9 with). The mapping is synthesized below from topology
+    // and re-inserted at index 3 to restore the internal 7/10-operand contract
+    // consumed by the decomposition body + TTNNResolveComposites.
+    auto srcOperands = adaptor.getOperands();
+    if (srcOperands.size() != 6 && srcOperands.size() != 9) {
+      return rewriter.notifyMatchFailure(
+          srcOp, "moe_decode expects 6 (no bias) or 9 (bias) operands.");
+    }
+    bool hasBias = srcOperands.size() == 9;
+
+    RankedTensorType outputType = mlir::cast<RankedTensorType>(
+        getTypeConverter()->convertType(srcOp.getResult(0).getType()));
+
+    // Synthesize the replicated expert_mapping constant ([D, E] uint16). w0 is
+    // slim-operand index 3 ([L, E_local, H, N]); its expert dim is the already
+    // EP-sharded experts-per-device.
+    auto w0Ty = mlir::cast<RankedTensorType>(srcOperands[3].getType());
+    int64_t expertsPerDevice = w0Ty.getShape()[1];
+    Value mapping = synthesizeMoeDecodeExpertMapping(
+        rewriter, srcOp.getLoc(), numDevices, expertsPerDevice);
+
+    // Full operand list with mapping re-inserted at index 3.
+    SmallVector<Value> operands;
+    operands.reserve(srcOperands.size() + 1);
+    operands.append(srcOperands.begin(), srcOperands.begin() + 3);
+    operands.push_back(mapping);
+    operands.append(srcOperands.begin() + 3, srcOperands.end());
+
+    // Synthesize the private decomposition function.
+    ModuleOp moduleOp = srcOp->getParentOfType<ModuleOp>();
+    std::string decompFuncName = "moe_decode_decomp";
+    {
+      unsigned counter = 0;
+      while (SymbolTable::lookupSymbolIn(moduleOp, decompFuncName)) {
+        decompFuncName = "moe_decode_decomp_" + std::to_string(counter++);
+      }
+    }
+    SmallVector<Type> argTypes = llvm::to_vector(ValueRange(operands).getTypes());
+    {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToEnd(moduleOp.getBody());
+      auto decompFunc = rewriter.create<func::FuncOp>(
+          srcOp.getLoc(), decompFuncName,
+          rewriter.getFunctionType(argTypes, {outputType}));
+      decompFunc.setPrivate();
+      Block *entry = decompFunc.addEntryBlock();
+      rewriter.setInsertionPointToStart(entry);
+      Value res = buildMoeDecodeDecompositionBody(
+          rewriter, srcOp.getLoc(), entry->getArguments(), hasBias, numDevices,
+          clusterAxis, static_cast<uint32_t>(layerId),
+          static_cast<uint32_t>(outputHeightShardDim),
+          static_cast<uint32_t>(intermediateSize), activation, bhRingSize,
+          outputType);
+      rewriter.create<mlir::func::ReturnOp>(srcOp.getLoc(), res);
+    }
+
+    // Typed composite_attributes consumed by the TTNNResolveComposites
+    // "moe_decode" entry (ints as i64 IntegerAttr, activation as a StringAttr).
+    SmallVector<NamedAttribute> compositeAttrs;
+    compositeAttrs.push_back(rewriter.getNamedAttr(
+        "num_devices", rewriter.getI64IntegerAttr(numDevices)));
+    compositeAttrs.push_back(rewriter.getNamedAttr(
+        "cluster_axis", rewriter.getI64IntegerAttr(clusterAxis)));
+    compositeAttrs.push_back(
+        rewriter.getNamedAttr("layer_id", rewriter.getI64IntegerAttr(layerId)));
+    compositeAttrs.push_back(rewriter.getNamedAttr(
+        "output_height_shard_dim",
+        rewriter.getI64IntegerAttr(outputHeightShardDim)));
+    compositeAttrs.push_back(rewriter.getNamedAttr(
+        "intermediate_size", rewriter.getI64IntegerAttr(intermediateSize)));
+    compositeAttrs.push_back(rewriter.getNamedAttr(
+        "activation_function",
+        rewriter.getStringAttr(
+            ttcore::stringifyMoEActivationFunction(activation))));
+    if (bhRingSize) {
+      compositeAttrs.push_back(rewriter.getNamedAttr(
+          "bh_ring_size", rewriter.getI64IntegerAttr(*bhRingSize)));
+    }
+
+    rewriter.replaceOpWithNewOp<ttcore::CompositeOp>(
+        srcOp, TypeRange{outputType}, operands,
+        rewriter.getStringAttr("moe_decode"),
+        FlatSymbolRefAttr::get(rewriter.getContext(), decompFuncName),
+        rewriter.getDictionaryAttr(compositeAttrs));
+    return success();
+  }
+};
+} // namespace
+
+namespace {
 // Pattern to convert mhlo.topk to ttir.topk
 class StableHLOTopKOpMHLOConversionPattern
     : public OpConversionPattern<mlir::stablehlo::CustomCallOp> {
@@ -9920,6 +10247,7 @@ static void addScaledDotProductAttentionDecodeOpConversionPattern(
       StableHLOToTTIRScaledDotProductAttentionOpConversionPattern,
       StableHLOToTTIRPagedScaledDotProductAttentionDecodeOpConversionPattern,
       StableHLOToTTCoreFlashMlaPrefillOpConversionPattern,
+      StableHLOToTTCoreMoeDecodeOpConversionPattern,
       StableHLOToTTIRPagedFlashMLADecodeOpConversionPattern,
       StableHLOToTTIRChunkedScaledDotProductAttentionOpConversionPattern>(
       typeConverter, ctx);

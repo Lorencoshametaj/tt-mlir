@@ -3203,8 +3203,10 @@ void MoeComputeOp::allocateSemaphores(::mlir::RewriterBase &rewriter) {
 // Persistent-mode bindings (3 output buffers + cross-device semaphore) are
 // materialized in the function prelude so they are trace-hoistable slots.
 namespace {
-// Persistent indices/scores layout: L1 HEIGHT_SHARDED on the op's drain core
-// (matches tt-metal's compute_output_specs).
+// Build the persistent metadata-output layout: L1 HEIGHT_SHARDED ROW_MAJOR on
+// drain core (0,0) (the default). When chained into moe_compute,
+// TTNNDeduceMoEComputeLayouts re-places these onto moe's device-derived drain
+// core; standalone, (0,0) is the tt-metal default.
 TTNNLayoutAttr getA2ADrainShardedLayout(MLIRContext *ctx,
                                         RankedTensorType resultType,
                                         CoreCoordAttr drainCore) {

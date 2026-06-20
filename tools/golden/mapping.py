@@ -2171,6 +2171,72 @@ def ttir_moe_compute_golden(
     )
 
 
+def moe_decode_golden(
+    tokens: GoldenMapTensor,
+    expert_indices: GoldenMapTensor,
+    expert_scores: GoldenMapTensor,
+    expert_mapping: GoldenMapTensor,
+    w0: GoldenMapTensor,
+    w1: GoldenMapTensor,
+    w2: GoldenMapTensor,
+    num_devices,
+    cluster_axis,
+    layer_id,
+    output_height_shard_dim,
+    intermediate_size,
+    activation_function,
+    dispatched_type_mlir: Type,
+    indices_type_mlir: Type,
+    scores_type_mlir: Type,
+    bias_0: Optional[GoldenMapTensor] = None,
+    bias_1: Optional[GoldenMapTensor] = None,
+    bias_2: Optional[GoldenMapTensor] = None,
+    bh_ring_size=None,
+    output_type_mlir: Optional[Type] = None,
+) -> GoldenMapTensor:
+    """Golden for the tt.moe_decode custom_call (the whole MoE decode block).
+
+    moe_decode == all_to_all_dispatch_metadata followed by moe_compute, so the
+    golden composes the two existing references: dispatch the raw per-device
+    tokens to their expert devices, then run the fused expert FFN + combine.
+    """
+    (
+        dispatched,
+        gathered_indices,
+        gathered_scores,
+    ) = ttir_all_to_all_dispatch_metadata_golden(
+        tokens,
+        expert_indices,
+        expert_scores,
+        expert_mapping,
+        num_devices,
+        cluster_axis,
+        dispatched_type_mlir,
+        indices_type_mlir,
+        scores_type_mlir,
+    )
+    return ttir_moe_compute_golden(
+        dispatched,
+        gathered_indices,
+        gathered_scores,
+        expert_mapping,
+        w0,
+        w1,
+        w2,
+        layer_id=layer_id,
+        output_height_shard_dim=output_height_shard_dim,
+        intermediate_size=intermediate_size,
+        has_bias=bias_0 is not None,
+        cluster_axis=cluster_axis,
+        bias_0=bias_0,
+        bias_1=bias_1,
+        bias_2=bias_2,
+        activation_function=activation_function,
+        bh_ring_size=bh_ring_size,
+        output_type_mlir=output_type_mlir,
+    )
+
+
 def ttir_matmul_golden(
     a: GoldenMapTensor,
     b: GoldenMapTensor,
@@ -8982,6 +9048,7 @@ GOLDEN_MAPPINGS: Dict[type, Callable] = {
 # StableHLO custom_call goldens
 STABLEHLO_CUSTOM_CALL_GOLDEN_MAPPINGS: Dict[str, Callable] = {
     "tt.flash_mla_prefill": flash_mla_prefill_golden,
+    "tt.moe_decode": moe_decode_golden,
 }
 
 
