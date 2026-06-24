@@ -17,6 +17,8 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
+#include "llvm/ADT/DenseMap.h"
+
 #define DEBUG_TYPE "D2MInsertDstRegisterAccessUnscheduled"
 
 namespace mlir::tt::d2m {
@@ -40,6 +42,21 @@ collectDstAccesses(GenericOp gOp, Region &region,
   CopyInfoMap copyInfos;
   DstSliceAllocator dstAllocator(dstCapacity);
   DstIntermediatesMap dstIntermediates;
+  llvm::DenseMap<Operation *, int64_t> remainingUses;
+
+  region.walk([&](OperandLoadStoreRegisterOpInterface computeOp) {
+    if (computeOp->getNumResults() != 1u) {
+      return;
+    }
+    int64_t useCount = 0;
+    for (Operation *user : computeOp->getUsers()) {
+      if (user->hasTrait<D2MGenericRegionComputeOpTrait>() ||
+          mlir::isa<affine::AffineStoreOp, memref::StoreOp>(user)) {
+        ++useCount;
+      }
+    }
+    remainingUses[computeOp.getOperation()] = useCount;
+  });
 
   auto getInPlaceDstSlice = [&](OperandLoadStoreRegisterOpInterface op) -> int {
     for (int64_t operandIdx : op.getOperandsLoadFromDstRegister()) {
@@ -49,15 +66,36 @@ collectDstAccesses(GenericOp gOp, Region &region,
       auto *defOp = op->getOperand(operandIdx).getDefiningOp();
       if (defOp) {
         auto *it = dstIntermediates.find(defOp);
-        if (it != dstIntermediates.end()) {
+        if (it != dstIntermediates.end() && remainingUses[defOp] <= 1) {
           return it->second.dstSlice;
         }
       }
     }
-    return dstAllocator.getCurrSliceIndex();
+    return -1;
   };
 
+  auto releaseConsumedIntermediates =
+      [&](OperandLoadStoreRegisterOpInterface op, int producedDstSlice) {
+        for (Value operand : op->getOperands()) {
+          Operation *defOp = operand.getDefiningOp();
+          auto *dstIt = dstIntermediates.find(defOp);
+          if (dstIt == dstIntermediates.end()) {
+            continue;
+          }
+          auto remainingIt = remainingUses.find(defOp);
+          if (remainingIt == remainingUses.end()) {
+            continue;
+          }
+          --remainingIt->second;
+          if (remainingIt->second == 0 &&
+              dstIt->second.dstSlice != producedDstSlice) {
+            dstAllocator.deallocateIntermediate(dstIt->second.dstSlice);
+          }
+        }
+      };
+
   region.walk([&](OperandLoadStoreRegisterOpInterface computeOp) {
+    int producedDstSlice = -1;
     auto notDstMemspace = [](auto op) {
       return op && ttcore::getMemorySpace(op.getMemRef()) !=
                        ttcore::MemorySpace::RegisterDst;
@@ -126,6 +164,10 @@ collectDstAccesses(GenericOp gOp, Region &region,
                      "in-place DST only supported for unary, tile matmul, "
                      "reductions, and tile+scalar ops");
           dstSlice = getInPlaceDstSlice(computeOp);
+          if (dstSlice < 0) {
+            dstSlice = numLoads > 0 ? firstInputDstSlice
+                                    : dstAllocator.allocateOutput();
+          }
         } else if (numLoads >= 2) {
           dstSlice = firstInputDstSlice;
           dstAllocator.setStoreToDst();
@@ -133,6 +175,7 @@ collectDstAccesses(GenericOp gOp, Region &region,
           dstSlice = dstAllocator.allocateOutput();
           dstAllocator.setStoreToDst();
         }
+        producedDstSlice = dstSlice;
         collectDstStoreAccess(potentialStore, copyInfos, dstSlice,
                               outermostInnerComputeLoop);
       } else if (auto scratchStore = mlir::dyn_cast<memref::StoreOp>(user)) {
@@ -150,6 +193,10 @@ collectDstAccesses(GenericOp gOp, Region &region,
                      "in-place DST only supported for unary, tile matmul, "
                      "reductions, and tile+scalar ops");
           dstSlice = getInPlaceDstSlice(computeOp);
+          if (dstSlice < 0) {
+            dstSlice = numLoads > 0 ? firstInputDstSlice
+                                    : dstAllocator.allocateOutput();
+          }
         } else if (numLoads >= 2) {
           dstSlice = firstInputDstSlice;
           dstAllocator.setStoreToDst();
@@ -157,37 +204,45 @@ collectDstAccesses(GenericOp gOp, Region &region,
           dstSlice = dstAllocator.allocateOutput();
           dstAllocator.setStoreToDst();
         }
+        producedDstSlice = dstSlice;
         collectDstStoreAccess(scratchStore, copyInfos, dstSlice,
                               outermostInnerComputeLoop);
       } else {
         TT_assert(user->hasTrait<D2MGenericRegionComputeOpTrait>());
-        TT_assertv(computeOp->hasOneUse(),
-                   "Currently we do not support multiple users in the same "
-                   "compute dst region.");
         TT_assert(computeOp->getNumResults() == 1u);
-        TT_assert(!dstIntermediates.contains(computeOp));
+        if (dstIntermediates.contains(computeOp)) {
+          continue;
+        }
 
         int dstSlice;
         if (computeOp.getDstRegInPlace() || computeOp.isScalarOperand(1)) {
           dstSlice = getInPlaceDstSlice(computeOp);
+          if (dstSlice < 0) {
+            dstSlice = numLoads > 0 ? firstInputDstSlice
+                                    : dstAllocator.allocateOutput();
+          }
         } else if (numLoads >= 2) {
           dstSlice = firstInputDstSlice;
         } else {
           dstSlice = dstAllocator.allocateOutput();
         }
 
-        if (mlir::isa<d2m::TileBcastOp>(computeOp)) {
+        if (mlir::isa<d2m::TileBcastOp>(computeOp) &&
+            computeOp->getOperand(0).getDefiningOp<affine::AffineLoadOp>()) {
           auto loadOp =
               computeOp->getOperand(0).getDefiningOp<affine::AffineLoadOp>();
-          TT_assert(loadOp != nullptr);
           auto bcastOp = mlir::cast<d2m::TileBcastOp>(computeOp);
+          producedDstSlice = dstSlice;
           recordDstAccess(loadOp, bcastOp, copyInfos, dstSlice,
                           outermostInnerComputeLoop, /*emitGuard=*/true);
         } else {
+          producedDstSlice = dstSlice;
           dstIntermediates[computeOp] = {dstSlice, outermostInnerComputeLoop};
         }
       }
     }
+
+    releaseConsumedIntermediates(computeOp, producedDstSlice);
 
     // Reserve any per-op DST scratch slices.
     for (int64_t i = 0, n = computeOp.getNumDstScratchSlices(); i < n; ++i) {

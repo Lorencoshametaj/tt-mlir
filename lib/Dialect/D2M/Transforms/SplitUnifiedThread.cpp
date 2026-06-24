@@ -105,8 +105,9 @@ LogicalResult wrapComputeInSynchronizedRegion(GenericOp genericOp,
       opsWithSynchronizableOps.insert(op->getParentOp());
     }
   });
-  assert(opsWithSynchronizableOps.size() == 1 &&
-         "synchronized scope must be unambiguous");
+  if (opsWithSynchronizableOps.empty()) {
+    return success();
+  }
 
   DenseSet<Operation *> outermostOps;
   bool walkFailed = false;
