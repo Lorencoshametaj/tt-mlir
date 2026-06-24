@@ -307,6 +307,110 @@ public:
   }
 };
 
+// torch scatter_reduce(dim=0) lowers to a multi-dim scatter whose column index
+// is a positional iota -- really a single-axis row scatter. At dims=[0,1] it
+// misses the embedding-backward lowering and hits the generic 1D flatten
+// (single-core scatter -> L1 clash under sharding). Rewrite concat(row, iota)
+// to a single-axis scatter (dims=[0], column as window) so it stays multi-core.
+// Runs before sharding. Conservative: rank-2, element-wise, concat(real, iota).
+// In-place rewrite that never erases the iota/concat, so sharing them is fine
+// (e.g. a CSE'd iota reused across blocks).
+class CollapseRowScatterPattern
+    : public OpRewritePattern<::mlir::stablehlo::ScatterOp> {
+  using OpRewritePattern<::mlir::stablehlo::ScatterOp>::OpRewritePattern;
+
+  // True if `value` is a positional iota. The frontend builds the column index
+  // as iota -> broadcast_in_dim -> reshape (shape-only ops that don't change
+  // the 0..C-1 values), so look through them to the IotaOp.
+  static bool tracesToIota(::mlir::Value value) {
+    while (value) {
+      ::mlir::Operation *def = value.getDefiningOp();
+      if (!def) {
+        return false;
+      }
+      if (::mlir::isa<::mlir::stablehlo::IotaOp>(def)) {
+        return true;
+      }
+      if (::mlir::isa<::mlir::stablehlo::BroadcastInDimOp,
+                      ::mlir::stablehlo::ReshapeOp>(def)) {
+        value = def->getOperand(0);
+        continue;
+      }
+      return false;
+    }
+    return false;
+  }
+
+public:
+  LogicalResult matchAndRewrite(::mlir::stablehlo::ScatterOp op,
+                                ::mlir::PatternRewriter &rewriter) const final {
+    auto dimNumbers = op.getScatterDimensionNumbers();
+    if (op.getInputs().size() != 1) {
+      return failure();
+    }
+    auto operandType =
+        mlir::cast<RankedTensorType>(op.getInputs()[0].getType());
+    if (operandType.getRank() != 2) {
+      return failure();
+    }
+    if (!dimNumbers.getUpdateWindowDims().empty()) {
+      return failure(); // element-wise only
+    }
+    ArrayRef<int64_t> scatterDims = dimNumbers.getScatterDimsToOperandDims();
+    if (scatterDims.size() != 2 || scatterDims[0] != 0 || scatterDims[1] != 1) {
+      return failure();
+    }
+
+    int64_t indexVectorDim = dimNumbers.getIndexVectorDim();
+    auto concat = op.getScatterIndices()
+                      .getDefiningOp<::mlir::stablehlo::ConcatenateOp>();
+    if (!concat ||
+        static_cast<int64_t>(concat.getDimension()) != indexVectorDim ||
+        concat.getInputs().size() != 2) {
+      return failure();
+    }
+
+    // Component 0 = real row coord, component 1 = positional column iota.
+    Value rowComp = concat.getInputs()[0];
+    Value colComp = concat.getInputs()[1];
+    auto rowType = mlir::cast<RankedTensorType>(rowComp.getType());
+    if (rowType.getRank() != 3 || rowType.getShape()[indexVectorDim] != 1) {
+      return failure();
+    }
+    // Graph traversal last — gated by the cheap structural checks above.
+    if (tracesToIota(rowComp) || !tracesToIota(colComp)) {
+      return failure();
+    }
+    int64_t numRows = rowType.getShape()[0];
+
+    Location loc = op.getLoc();
+    // Row coord is constant along the column axis -> take column 0: [N,1,1].
+    auto slicedType =
+        RankedTensorType::get({numRows, 1, 1}, rowType.getElementType());
+    Value sliced = rewriter.create<::mlir::stablehlo::SliceOp>(
+        loc, slicedType, rowComp, rewriter.getDenseI64ArrayAttr({0, 0, 0}),
+        rewriter.getDenseI64ArrayAttr({numRows, 1, 1}),
+        rewriter.getDenseI64ArrayAttr({1, 1, 1}));
+    auto rowIndexType =
+        RankedTensorType::get({numRows, 1}, rowType.getElementType());
+    Value rowIndex = rewriter.create<::mlir::stablehlo::ReshapeOp>(
+        loc, rowIndexType, sliced);
+
+    // Scatter only dim 0; the column (operand dim 1) becomes the update window.
+    auto newDimNumbers = ::mlir::stablehlo::ScatterDimensionNumbersAttr::get(
+        rewriter.getContext(), /*update_window_dims=*/{1},
+        /*inserted_window_dims=*/{0}, /*input_batching_dims=*/{},
+        /*scatter_indices_batching_dims=*/{},
+        /*scatter_dims_to_operand_dims=*/{0}, /*index_vector_dim=*/1);
+
+    rewriter.modifyOpInPlace(op, [&]() {
+      op.getScatterIndicesMutable().assign(rowIndex);
+      op.setScatterDimensionNumbersAttr(newDimNumbers);
+    });
+    return success();
+  }
+};
+
 struct StableHLOFusingPass
     : public impl::StableHLOFusingPassBase<StableHLOFusingPass> {
 public:
@@ -317,6 +421,7 @@ public:
     RewritePatternSet patterns(&getContext());
     patterns.add<ConcatenateToBroadcastInDimFusionPattern>(&getContext());
     patterns.add<ReshapeGatherFusionPattern>(&getContext());
+    patterns.add<CollapseRowScatterPattern>(&getContext());
 
     GreedyRewriteConfig config;
     config.setUseTopDownTraversal(true);
