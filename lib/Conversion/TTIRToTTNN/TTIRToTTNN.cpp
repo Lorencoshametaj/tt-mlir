@@ -2521,7 +2521,8 @@ public:
         static_cast<uint32_t>(adaptor.getClusterAxis()),
         /*sub_device_id=*/nullptr,
         /*num_links=*/nullptr,
-        /*topology=*/nullptr);
+        /*topology=*/nullptr,
+        /*compute_config=*/nullptr);
 
     return success();
   }

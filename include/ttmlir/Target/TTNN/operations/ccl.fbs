@@ -24,6 +24,7 @@ table AllReduceOp {
   memory_config: tt.target.ttnn.MemoryConfig;
   num_links: uint32 = null;
   topology: tt.target.Topology = null;
+  compute_config: tt.target.ttnn.DeviceComputeKernelConfig;
 }
 
 table AllReduceAsyncOp {

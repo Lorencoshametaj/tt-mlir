@@ -3205,7 +3205,8 @@ def TTNN_ReduceScatterOp: TTNN_Op<"reduce_scatter",
     let hasFolder = 1;
 }
 
-def TTNN_AllReduceOp: TTNN_Op<"all_reduce", [OpModelExempt]> {
+def TTNN_AllReduceOp: TTNN_Op<"all_reduce",
+    [TTNN_ComputeKernelConfigOpInterface, OpModelExempt]> {
     let summary = "All reduce op.";
     let description = [{
         Tensor All Reduce operation
@@ -3216,7 +3217,8 @@ def TTNN_AllReduceOp: TTNN_Op<"all_reduce", [OpModelExempt]> {
                          UI32Attr:$cluster_axis,
                          OptionalAttr<UI32Attr>:$sub_device_id,
                          OptionalAttr<UI32Attr>:$num_links,
-                         OptionalAttr<TTCore_TopologyAttr>:$topology);
+                         OptionalAttr<TTCore_TopologyAttr>:$topology,
+                         OptionalAttr<TTNN_DeviceComputeKernelConfig>:$compute_config);
 
     let results = (outs AnyRankedTensor:$result);
 

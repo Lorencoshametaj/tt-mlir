@@ -5,9 +5,11 @@
 #include "operations/ccl/all_reduce.h"
 #include "tt/runtime/detail/common/common.h"
 #include "tt/runtime/detail/common/logger.h"
+#include "tt/runtime/detail/ttnn/operations/utils.h"
 #include "tt/runtime/detail/ttnn/utils.h"
 #include "ttnn/operations/ccl/all_reduce/all_reduce.hpp"
 #include "ttnn/operations/ccl/ccl_host_types.hpp"
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
 namespace tt::runtime::ttnn::operations::ccl {
 void run(const ::tt::target::ttnn::AllReduceOp *op, ProgramContext &context) {
@@ -33,8 +35,15 @@ void run(const ::tt::target::ttnn::AllReduceOp *op, ProgramContext &context) {
         ::tt::runtime::common::toMetalTopology(op->topology().value()));
   }
 
-  ::ttnn::Tensor out = ::ttnn::all_reduce(
-      input, clusterAxis, subDeviceId, outputMemoryConfig, numLinks, topology);
+  std::optional<::ttnn::DeviceComputeKernelConfig> computeConfig;
+  if (op->compute_config()) {
+    computeConfig =
+        utils::createDeviceComputeKernelConfig(op->compute_config());
+  }
+
+  ::ttnn::Tensor out =
+      ::ttnn::all_reduce(input, clusterAxis, subDeviceId, outputMemoryConfig,
+                         numLinks, topology, computeConfig);
   tensorPool.insertTTNNTensorAndValidate(op->out(), out);
 }
 } // namespace tt::runtime::ttnn::operations::ccl

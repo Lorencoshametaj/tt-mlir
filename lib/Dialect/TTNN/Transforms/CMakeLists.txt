@@ -80,7 +80,7 @@ add_mlir_dialect_library(MLIRTTNNTransforms
         Workarounds/Decomposition/RMSNormConfigRewritePattern.cpp
         Workarounds/Decomposition/TopKRouterGptDecompositionRewritePattern.cpp
         Workarounds/Decomposition/DistributedRMSNormWidthShardInputRewritePattern.cpp
-        Workarounds/Decomposition/ReduceScatterConfigRewritePattern.cpp
+        Workarounds/Decomposition/CCLConfigRewritePattern.cpp
         Workarounds/Decomposition/RotaryEmbeddingOpRewritePattern.cpp
         Workarounds/Decomposition/PadHighDimRewritePattern.cpp
         Workarounds/TTNNWorkaroundsPatterns.cpp

@@ -45,7 +45,7 @@ LogicalResult TTNNAllReduceReshapeWorkarounds::matchAndRewrite(
       ttmlir::utils::appendLocationSuffix(op.getLoc(), "_all_reduce_2d"),
       paddedOutputType, reshapeInput.getResult(), op.getReduceType(),
       op.getClusterAxis(), op.getSubDeviceIdAttr(), op.getNumLinksAttr(),
-      op.getTopologyAttr());
+      op.getTopologyAttr(), op.getComputeConfigAttr());
 
   // Reshape back to original 1D shape.
   rewriter.replaceOp(op, ttir_to_ttnn::utils::generateReshape(
