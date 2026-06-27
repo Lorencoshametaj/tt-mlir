@@ -4,7 +4,7 @@ SHELL ["/bin/bash", "-c"]
 # Set environment variables
 ENV DEBIAN_FRONTEND=noninteractive
 
-ARG TT_METAL_DEPENDENCIES_COMMIT=881ddfabc74a7a5df6b70a514efda6b4bb2f8e74
+ARG TT_METAL_DEPENDENCIES_COMMIT=f017f9841947a73e868f25eab4450f19126e60db
 
 # Install dependencies
 RUN <<EOT
